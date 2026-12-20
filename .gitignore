@@ -1,0 +1,27 @@
+node_modules/
+dist/
+dist-server/
+.data/
+.env
+.env.*
+!.env.example
+*.log
+.DS_Store
+coverage/
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+dist-server/
+.vite/
+
+# Google AI Studio workspace files
+.aistudio/
+metadata.json
+
+# Local database and generated data
+.data/
+
+# TypeScript cache
+*.tsbuildinfo
