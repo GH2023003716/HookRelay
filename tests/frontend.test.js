@@ -3,6 +3,7 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -156,4 +157,53 @@ test('production frontend assets bypass API CORS while API CORS remains enforced
   assert.match(missingAsset.headers.get('content-type'), /^text\/plain\b/);
   assert.equal(api.status, 403);
   assert.match(api.headers.get('content-type'), /^application\/json\b/);
+});
+
+test('production API CORS allows the configured Render origin and rejects untrusted origins', (t) => {
+  const distDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hookrelay-cors-dist-'));
+  fs.writeFileSync(path.join(distDir, 'index.html'), '<!doctype html><div id="root"></div>');
+  t.after(() => fs.rmSync(distDir, { recursive: true, force: true }));
+
+  const productionOrigin = 'https://hookrelay-uw5y.onrender.com';
+  const script = `
+    import assert from 'node:assert/strict';
+    import { createApp } from './server.ts';
+
+    const app = createApp({ isProduction: true, distDir: process.env.TEST_DIST_DIR });
+    const server = app.listen(0, '127.0.0.1');
+    await new Promise((resolve) => server.once('listening', resolve));
+    try {
+      const baseUrl = 'http://127.0.0.1:' + server.address().port;
+      const allowed = await fetch(baseUrl + '/api/auth/me', {
+        headers: { Origin: process.env.TEST_ALLOWED_ORIGIN },
+      });
+      assert.equal(allowed.status, 401);
+      assert.equal(allowed.headers.get('access-control-allow-origin'), process.env.TEST_ALLOWED_ORIGIN);
+
+      const denied = await fetch(baseUrl + '/api/auth/me', {
+        headers: { Origin: 'https://untrusted.example' },
+      });
+      assert.equal(denied.status, 403);
+      assert.equal(denied.headers.get('access-control-allow-origin'), null);
+    } finally {
+      await new Promise((resolve) => server.close(resolve));
+    }
+  `;
+  const result = spawnSync(
+    process.execPath,
+    ['--import', 'tsx', '--input-type=module', '-e', script],
+    {
+      cwd: process.cwd(),
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        NODE_ENV: 'production',
+        APP_URL: 'http://localhost:3000',
+        CORS_ORIGINS: productionOrigin,
+        TEST_ALLOWED_ORIGIN: productionOrigin,
+        TEST_DIST_DIR: distDir,
+      },
+    }
+  );
+  assert.equal(result.status, 0, `${result.stdout}${result.stderr}`);
 });
