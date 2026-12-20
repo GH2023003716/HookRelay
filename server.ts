@@ -28,7 +28,24 @@ import { deliveryWorker } from './server/services/deliveryWorker.js';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-export function createApp() {
+function resolveProductionDistDir() {
+  const candidates = [
+    path.resolve(process.cwd(), 'dist'),
+    path.resolve(__dirname, '..', 'dist'),
+    path.resolve(__dirname, 'dist'),
+  ];
+  return candidates.find((candidate) => fs.existsSync(path.join(candidate, 'index.html'))) || null;
+}
+
+export function createApp(
+  options: { isProduction?: boolean; distDir?: string } = {}
+) {
+  const isProduction = options.isProduction ?? config.isProduction;
+  const distDir = options.distDir ?? (isProduction ? resolveProductionDistDir() : null);
+  if (isProduction && !distDir) {
+    throw new Error('Production frontend build not found: expected dist/index.html.');
+  }
+
   const app = express();
 
   app.set('trust proxy', 1);
@@ -36,17 +53,54 @@ export function createApp() {
   app.use(
     helmet({
       // Allow AI Studio iframe preview and Vite dev scripts in non-production
-      contentSecurityPolicy: config.isProduction ? undefined : false,
+      contentSecurityPolicy: isProduction ? undefined : false,
       crossOriginEmbedderPolicy: false,
       frameguard: false,
     })
   );
 
+  // Frontend files are public and same-origin; serve them before API CORS checks.
+  // This prevents an API origin allowlist from turning assets into JSON 403 responses.
+  if (distDir) {
+    app.use(
+      express.static(distDir, {
+        index: false,
+        setHeaders(res, filePath) {
+          if (path.basename(filePath) === 'index.html') {
+            res.setHeader('Cache-Control', 'no-cache');
+          }
+        },
+      })
+    );
+    app.use((req, res, next) => {
+      if (
+        req.method === 'GET' &&
+        (req.path.startsWith('/assets/') || req.path.startsWith('/src/assets/'))
+      ) {
+        return res.status(404).type('text/plain').send('Frontend asset not found.');
+      }
+      return next();
+    });
+    app.use((req, res, next) => {
+      if (
+        req.method === 'GET' &&
+        !req.path.startsWith('/api/') &&
+        req.path !== '/api' &&
+        !path.extname(req.path)
+      ) {
+        return res.sendFile(path.join(distDir, 'index.html'), {
+          headers: { 'Cache-Control': 'no-cache' },
+        });
+      }
+      return next();
+    });
+  }
+
   app.use(
     cors({
       origin(origin, callback) {
         if (!origin) return callback(null, true);
-        if (!config.isProduction) {
+        if (!isProduction) {
           return callback(null, true);
         }
         if (config.corsOrigins.includes(origin)) {
@@ -77,7 +131,7 @@ export function createApp() {
   app.use('/api/dashboard', dashboardRouter);
 
   // Controlled development-only local test receiver (disabled in production)
-  if (!config.isProduction && process.env.ENABLE_DEV_RECEIVER !== 'false') {
+  if (!isProduction && process.env.ENABLE_DEV_RECEIVER !== 'false') {
     app.use('/api/dev-receiver', devReceiverRouter);
   }
 
@@ -102,19 +156,6 @@ async function startServer() {
       appType: 'spa',
     });
     app.use(vite.middlewares);
-  } else {
-    const distDir = fs.existsSync(path.resolve(__dirname, 'dist'))
-      ? path.resolve(__dirname, 'dist')
-      : path.resolve(__dirname, '..', 'dist');
-    if (fs.existsSync(distDir)) {
-      app.use(express.static(distDir));
-      app.use((req, res, next) => {
-        if (req.method === 'GET' && !req.path.startsWith('/api/')) {
-          return res.sendFile(path.join(distDir, 'index.html'));
-        }
-        return next();
-      });
-    }
   }
 
   const server = app.listen(config.port, '0.0.0.0', () => {

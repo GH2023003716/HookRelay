@@ -4,7 +4,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import { createApp } from '../server.ts';
 import {
   formatDuration,
   formatBytes,
@@ -117,4 +119,41 @@ test('App router declares all 12 required HookRelay routes', () => {
   for (const route of expectedRoutes) {
     assert.ok(appSource.includes(route), `Missing route ${route} in src/App.tsx`);
   }
+});
+
+test('production frontend assets bypass API CORS while API CORS remains enforced', async (t) => {
+  const distDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hookrelay-production-dist-'));
+  const assetsDir = path.join(distDir, 'assets');
+  fs.mkdirSync(assetsDir);
+  fs.writeFileSync(path.join(distDir, 'index.html'), '<!doctype html><div id="root"></div>');
+  fs.writeFileSync(path.join(assetsDir, 'app.css'), 'body { color: black; }');
+  fs.writeFileSync(path.join(assetsDir, 'app.js'), 'console.log("app");');
+
+  const server = createApp({ isProduction: true, distDir }).listen(0, '127.0.0.1');
+  t.after(async () => {
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(distDir, { recursive: true, force: true });
+  });
+  await new Promise((resolve) => server.once('listening', resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  const headers = { Origin: 'https://unlisted-render-origin.example' };
+
+  const [css, js, spa, missingAsset, api] = await Promise.all([
+    fetch(`${baseUrl}/assets/app.css`, { headers }),
+    fetch(`${baseUrl}/assets/app.js`, { headers }),
+    fetch(`${baseUrl}/deliveries`, { headers }),
+    fetch(`${baseUrl}/assets/old-build.js`, { headers }),
+    fetch(`${baseUrl}/api/auth/me`, { headers }),
+  ]);
+
+  assert.equal(css.status, 200);
+  assert.match(css.headers.get('content-type'), /^text\/css\b/);
+  assert.equal(js.status, 200);
+  assert.match(js.headers.get('content-type'), /^(text|application)\/javascript\b/);
+  assert.equal(spa.status, 200);
+  assert.equal(spa.headers.get('cache-control'), 'no-cache');
+  assert.equal(missingAsset.status, 404);
+  assert.match(missingAsset.headers.get('content-type'), /^text\/plain\b/);
+  assert.equal(api.status, 403);
+  assert.match(api.headers.get('content-type'), /^application\/json\b/);
 });
